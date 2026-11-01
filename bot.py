@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from logging.handlers import RotatingFileHandler
 
-__version__ = "29.7"
+__version__ = "29.8"
 
 # ---------------- CONFIG ----------------
 API_KEY = os.environ.get("BITGET_API_KEY", "")
@@ -66,6 +66,15 @@ MOMENTUM_BREAKOUT_LOOKBACK = 10
 MOMENTUM_BREAKOUT_MARGIN = 0.001
 
 EMA_TOLERANCE = 0.985
+# v29.8: filtre de DIRECTIE pentru mean-reversion. Analiza a 24 tranzactii
+# (15 oct - 1 nov) a aratat ca intrarile mean-reversion cu Regim=TREND au dat
+# net -$0.36 din -$0.63 total, iar cele cu ADX>30 singure -$0.33 cu 6 stopuri
+# din 9 tranzactii. Cauza: ADX masoara PUTEREA trendului, nu DIRECTIA — o
+# scadere violenta are ADX mare, iar codul vechi SLABEA filtrul exact atunci.
+EMA_SLOPE_LOOKBACK = 6       # cate lumanari 1h in urma comparam EMA50
+EMA_SLOPE_MIN = 0.0          # EMA50 trebuie sa fie mai sus decat acum 6h
+MEAN_REV_EMA_TOLERANCE = 1.0 # pt mean-reversion pretul trebuie CHIAR peste EMA50
+MEAN_REV_BLOCK_ADX = 30      # peste acest ADX, mean-reversion doar daca EMA urca
 EMA_PERIOD_TREND = 50
 EMA_PERIOD_MACRO = 30
 
@@ -668,6 +677,24 @@ def calculate_ema(closes, period=50):
     for price in closes[period:]: ema = price * k + ema * (1 - k)
     return ema
 
+def calculate_ema_slope(closes, period=50, lookback=6):
+    """v29.8: panta EMA — cat la suta e EMA de acum fata de EMA de acum
+    `lookback` lumanari. Pozitiv = EMA urca, negativ = EMA coboara.
+
+    Motiv: pana acum botul verifica doar 'pretul e peste EMA50', cu toleranta
+    de 1.5% (EMA_TOLERANCE=0.985). Intr-o scadere lenta pretul sta exact in
+    acea banda si filtrul nu blocheaza nimic, desi EMA coboara clar. Panta
+    spune directia, nu doar pozitia.
+    """
+    if len(closes) < period + lookback:
+        return None
+    now = calculate_ema(closes, period)
+    past = calculate_ema(closes[:-lookback], period)
+    if now is None or past is None or past == 0:
+        return None
+    return (now - past) / past
+
+
 def calculate_atr(highs, lows, closes, period=14):
     if len(closes) < period + 1: return None
     trs = []
@@ -1166,7 +1193,15 @@ def run_bot():
     start_msg = (f"🤖 Bot v{__version__} (Spot Long + Futures Short) pornit! Mod: {mode}\n"
                  f"Balance start: {balance_display}\n"
                  f"💾 Date salvate în: {DATA_DIR}{' ✅ persistent' if DATA_DIR != '.' else ' ⚠️ EFEMER - se pierde la redeploy!'}\n"
-                 f"🔧 v29.7 NOU — FIX CRITIC pe stopul protejat:\n"
+                 f"🔧 v29.8 NOU — FILTRU DE DIRECTIE (nu mai prinde cutitul care cade):\n"
+                 f"• Mean-reversion nu mai intra in trend puternic (ADX>{MEAN_REV_BLOCK_ADX}) decat daca\n"
+                 f"  EMA50 chiar URCA. Inainte codul SLABEA filtrul exact cand trendul era\n"
+                 f"  mai puternic — dar ADX masoara puterea, nu directia.\n"
+                 f"• Nou: panta EMA50 pe 1h ({EMA_SLOPE_LOOKBACK} lumanari in urma), nu doar pozitia pretului.\n"
+                 f"• Mean-reversion cere pretul CHIAR peste EMA50 (toleranta 1.5% → 0%).\n"
+                 f"• Motiv: 15 oct-1 nov, mean-reversion in Regim=TREND a dat -$0.36 din -$0.63;\n"
+                 f"  doar cele cu ADX>30 au dat -$0.33 cu 6 stopuri din 9 tranzactii.\n"
+                 f"🔧 v29.7 — FIX pe stopul protejat:\n"
                  f"• Plasa se armeaza acum la 100% din stop (nu 50%) si sta la 40% din stop,\n"
                  f"  minim +{PROTECTED_STOP_MIN_FLOOR*100:.1f}% brut. Inainte distanta prag→podea era 0.2×stop\n"
                  f"  (0.24% la un stop de 1.2%) = zgomot, si orice castig era taiat la +$0.01.\n"
@@ -1260,6 +1295,9 @@ def run_bot():
 
                     macro_uptrend = price > ema50_4h * EMA_TOLERANCE
                     ema_ok = price > ema50_1h * EMA_TOLERANCE
+                    # v29.8: directia EMA50, nu doar pozitia pretului fata de ea
+                    ema_slope_1h = calculate_ema_slope(closes_1h, EMA_PERIOD_TREND, EMA_SLOPE_LOOKBACK)
+                    ema_rising = ema_slope_1h is not None and ema_slope_1h > EMA_SLOPE_MIN
                     regime = "TREND" if adx and adx > ADX_TREND_THRESHOLD else "RANGE"
 
                     if len(volumes_15m) >= 22:
@@ -1277,7 +1315,12 @@ def run_bot():
                     spread_ok = spread < MAX_SPREAD_PCT
 
                     logger.info(f"📊 {symbol} | ${price:.4f} | RSI:{rsi_15m}/{rsi_1h} | Macro:{'✅' if macro_uptrend else '❌'} | "
-                                f"Regime:{regime}(ADX {adx}) | Vol:{last_closed_volume/avg_volume if avg_volume else 0:.2f}x")
+                                f"Regime:{regime}(ADX {adx}) | EMA50:{'↗' if ema_rising else '↘'}"
+                                f"{(ema_slope_1h*100):+.2f}% | "
+                                f"Vol:{last_closed_volume/avg_volume if avg_volume else 0:.2f}x"
+                                if ema_slope_1h is not None else
+                                f"Regime:{regime}(ADX {adx}) | EMA50:? | "
+                                f"Vol:{last_closed_volume/avg_volume if avg_volume else 0:.2f}x")
 
                     if symbol not in positions:
                         if len(positions) >= MAX_CONCURRENT_POSITIONS: continue
@@ -1286,11 +1329,22 @@ def run_bot():
                         regime_ok = (regime == "TREND") if REQUIRE_TREND_REGIME else True
                         size_multiplier = 1.0 if regime == "TREND" else RANGE_SIZE_MULTIPLIER
 
+                        # v29.8: INVERSAT. Codul vechi era:
+                        #     if regime == "TREND" and adx > 30:
+                        #         mean_rev_rsi_ok = rsi_15m < RSI_BUY_15M + 5 ...
+                        # adica atunci cand trendul era cel mai puternic, botul CUMPARA MAI USOR.
+                        # Dar ADX nu stie directia — o prabusire are ADX mare. Asa a cumparat
+                        # BTC la RSI 31 cu ADX 42.67, LINK la RSI 23.5 cu ADX 31, BGB la RSI 26
+                        # cu ADX 36 — toate stop-loss. Acum, in trend puternic, mean-reversion
+                        # intra DOAR daca EMA50 chiar urca (nu prindem cutitul care cade).
                         mean_rev_rsi_ok = rsi_15m < RSI_BUY_15M and RSI_MIN_1H < rsi_1h < RSI_MAX_1H
-                        if regime == "TREND" and adx and adx > 30:
-                            mean_rev_rsi_ok = rsi_15m < RSI_BUY_15M + 5 and rsi_1h < RSI_MAX_1H + 5
+                        mean_rev_ema_ok = price > ema50_1h * MEAN_REV_EMA_TOLERANCE
+                        mean_rev_trend_ok = True
+                        if regime == "TREND" and adx and adx > MEAN_REV_BLOCK_ADX:
+                            mean_rev_trend_ok = ema_rising
                         mean_rev_vwap_ok = price < vwap * 1.01 if vwap else True
-                        mean_rev_ok = mean_rev_rsi_ok and mean_rev_vwap_ok
+                        mean_rev_ok = (mean_rev_rsi_ok and mean_rev_vwap_ok
+                                       and mean_rev_ema_ok and mean_rev_trend_ok)
 
                         momentum_ok = False
                         if MOMENTUM_ENABLED and len(highs_15m) > MOMENTUM_BREAKOUT_LOOKBACK:
@@ -1349,6 +1403,12 @@ def run_bot():
                             if not ema_ok: blocked.append("EMA1h")
                             if in_cooldown: blocked.append("cooldown")
                             if not entry_ok: blocked.append("semnal-intrare")
+                            # v29.8: motiv separat, ca sa vedem in /stats cat de des
+                            # ne salveaza filtrul de directie
+                            if not entry_ok and not mean_rev_trend_ok:
+                                blocked.append("cutit-care-cade(ADX+EMA)")
+                            if not entry_ok and mean_rev_trend_ok and not mean_rev_ema_ok:
+                                blocked.append("sub-EMA50")
                             if not volume_ok: blocked.append("volum")
                             if not spread_ok: blocked.append("spread")
                             if not corr_ok: blocked.append("corelatie")
