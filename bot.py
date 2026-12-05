@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from logging.handlers import RotatingFileHandler
 
-__version__ = "29.9"
+__version__ = "29.10"
 
 # ---------------- CONFIG ----------------
 API_KEY = os.environ.get("BITGET_API_KEY", "")
@@ -230,7 +230,38 @@ EXCHANGE_STOP_LOSS_ENABLED = True
 # ═══════════════════════════════════════════════════════════════
 # FUTURES SHORT
 # ═══════════════════════════════════════════════════════════════
-FUTURES_ENABLED = True
+# v29.10: OPRIT. Modulul de short a stat pornit din v29 (august) si nu a
+# deschis NICIODATA o pozitie, inclusiv in caderea BTC de la ~$83.000 (1 nov)
+# la ~$60.000 (5 dec). Nu a fost lipsa de ocazii — sunt trei defecte in lant,
+# toate tacute. Daca se reporneste vreodata, ASTEA trebuie reparate intai:
+#
+#   1. CONDITIE AUTO-ANULATA (intrarea principala, "short-breakdown"):
+#      breakdown_ok cere pretul sub minimul ultimelor 10 lumanari, iar
+#      rsi_ok cere 55 < RSI < 78. Cand pretul face un minim nou, RSI e
+#      aproape mereu 20-45; intersectia celor doua e practic goala. Banda
+#      55-78 are sens doar pentru shortarea unui reviriment supracumparat
+#      (ce face deja short-continuation), nu pentru un breakdown. Pe
+#      breakdown ar trebui doar un PRAG DE JOS (sa nu shortam in
+#      capitulare), nu o banda.
+#
+#   2. MARIME SUB MINIM: MAX_FUTURES_EXPOSURE_PCT=0.30 plafoneaza notionalul
+#      la 30% din equity, iar MIN_FUTURES_TRADE_USDT=10 arunca orice e sub
+#      $10. Sub ~$33 equity ordinul e sarit mereu, indiferent de semnal.
+#
+#   3. ROTUNJIRE CARE DA ZERO: compute_futures_size face
+#      math.floor(size*1000)/1000, adica 3 zecimale fixe pentru toate
+#      monedele. Pe BTC la $60.000, orice sub 0.001 BTC (~$60 notional)
+#      devine 0.000 — tacut, fara eroare in log. Ca plafonul de 30% sa
+#      ajunga la $60 ar trebui ~$200 equity. Reparatia corecta e sa citim
+#      volumePlace si minTradeNum reale de la
+#      /api/v2/mix/market/contracts, nu sa rotunjim fix.
+#
+# Peste toate astea: minimele reale Bitget (ETH perpetual ~0.01 ETH ≈ $27)
+# depasesc intregul buget de expunere la un cont de ~$50. Deci chiar reparat,
+# shortul nu poate tranzactiona pana nu creste contul semnificativ.
+# Si de retinut: in backtest shortul a iesit la -3%, cu 5 din 6 ferestre
+# out-of-sample pe minus. Repornirea lui nu e automat o veste buna.
+FUTURES_ENABLED = False
 FUTURES_LEVERAGE = 2
 FUTURES_MARGIN_MODE = "isolated"
 FUTURES_PRODUCT_TYPE = "USDT-FUTURES"
@@ -1206,10 +1237,19 @@ def run_bot():
 
     balance_display = f"${virtual_balance:.2f}" if DRY_RUN else "real (din cont)"
 
-    start_msg = (f"🤖 Bot v{__version__} (Spot Long + Futures Short) pornit! Mod: {mode}\n"
+    start_msg = (f"🤖 Bot v{__version__} ({'Spot Long + Futures Short' if FUTURES_ENABLED else 'doar Spot Long'}) pornit! Mod: {mode}\n"
                  f"Balance start: {balance_display}\n"
                  f"💾 Date salvate în: {DATA_DIR}{' ✅ persistent' if DATA_DIR != '.' else ' ⚠️ EFEMER - se pierde la redeploy!'}\n"
-                 f"🔧 v29.9 NOU — pragul ADX scos, short deblocat:\n"
+                 f"🔧 v29.10 NOU — SHORT OPRIT:\n"
+                 f"• Modulul de futures short e dezactivat. A stat pornit din august si nu a\n"
+                 f"  deschis niciodata o pozitie, nici in caderea BTC de la ~$83.000 la ~$60.000.\n"
+                 f"• Trei defecte in lant, toate tacute: conditia principala se auto-anula\n"
+                 f"  (cerea pret in minim nou SI RSI>55 simultan), marimea cadea sub minimul\n"
+                 f"  de $10, iar rotunjirea la 3 zecimale facea pozitiile BTC exact zero.\n"
+                 f"• Peste toate: minimele reale Bitget depasesc bugetul de expunere la un\n"
+                 f"  cont de marimea asta. Reparam si repornim cand creste contul.\n"
+                 f"• Detaliile complete sunt in comentariul de deasupra FUTURES_ENABLED.\n"
+                 f"🔧 v29.9 — pragul ADX scos:\n"
                  f"• Mean-reversion intra acum DOAR daca EMA50 urca, indiferent de ADX.\n"
                  f"  Pragul de 30 din v29.8 nu s-a declansat practic niciodata: din 8\n"
                  f"  tranzactii (29 nov-3 dec) o singura una a fost peste el, iar toate\n"
@@ -1242,7 +1282,7 @@ def run_bot():
                  f"🔧 v29: Rate limiter, circuit breaker, health server (port {HEALTH_PORT}) pentru Northflank.\n"
                  f"🔧 v29.1: Trend Continuation — doar BTC/ETH, cumpara pe mic pullback (0.3-2%)\n"
                  f"   in trend puternic (ADX>{TREND_CONTINUATION_ADX_MIN}), fara banda RSI ingusta a momentum-ului.\n"
-                 f"🔧 v29: FUTURES SHORT activ LIVE — {FUTURES_LEVERAGE}x Izolat pe {', '.join(FUTURES_SYMBOLS)}.\n"
+                 f"🔧 v29: Futures short — {'ACTIV ' + str(FUTURES_LEVERAGE) + 'x Izolat pe ' + ', '.join(FUTURES_SYMBOLS) if FUTURES_ENABLED else 'OPRIT din v29.10'}.\n"
                  f"   Long ramane pe Spot, Short pe Futures — fara conflict intre ele.\n"
                  f"🔧 v27.1: trades.csv salveaza si RSI/ADX/volum de la INTRARE pentru backtesting.\n"
                  f"🔧 v27: Alocare max/tranzactie {MAX_ALLOCATION_PER_TRADE*100:.0f}%, expunere totala max {MAX_TOTAL_EXPOSURE_PCT*100:.0f}%.\n"
@@ -1250,7 +1290,7 @@ def run_bot():
                  f"🔧 v24: RSI formula Wilder, candele sortate cronologic, momentum cere candela verde.\n"
                  f"🔧 v23: RSI>70 inchide pozitia DOAR daca e pe profit net (min +{RSI_SELL_MIN_NET_PROFIT*100:.1f}%).\n"
                  f"Comenzi: /pause /resume /status /stats /resetstats\n"
-                 f"Risc 2% | Long max {MAX_CONCURRENT_POSITIONS} | Short max {MAX_FUTURES_POSITIONS}\n"
+                 f"Risc 2% | Long max {MAX_CONCURRENT_POSITIONS}{' | Short max ' + str(MAX_FUTURES_POSITIONS) if FUTURES_ENABLED else ''}\n"
                  f"Monitorizez Spot: {', '.join(SYMBOLS)}")
     logger.info(start_msg)
     send_telegram(start_msg)
