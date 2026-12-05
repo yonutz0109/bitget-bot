@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from logging.handlers import RotatingFileHandler
 
-__version__ = "29.8"
+__version__ = "29.9"
 
 # ---------------- CONFIG ----------------
 API_KEY = os.environ.get("BITGET_API_KEY", "")
@@ -71,10 +71,18 @@ EMA_TOLERANCE = 0.985
 # net -$0.36 din -$0.63 total, iar cele cu ADX>30 singure -$0.33 cu 6 stopuri
 # din 9 tranzactii. Cauza: ADX masoara PUTEREA trendului, nu DIRECTIA — o
 # scadere violenta are ADX mare, iar codul vechi SLABEA filtrul exact atunci.
-EMA_SLOPE_LOOKBACK = 6       # cate lumanari 1h in urma comparam EMA50
-EMA_SLOPE_MIN = 0.0          # EMA50 trebuie sa fie mai sus decat acum 6h
+EMA_SLOPE_LOOKBACK = 6       # cate lumanari inapoi comparam EMA50
+EMA_SLOPE_MIN = 0.0          # EMA50 trebuie sa fie mai sus decat acum 6 lumanari
 MEAN_REV_EMA_TOLERANCE = 1.0 # pt mean-reversion pretul trebuie CHIAR peste EMA50
-MEAN_REV_BLOCK_ADX = 30      # peste acest ADX, mean-reversion doar daca EMA urca
+# v29.9: MEAN_REV_BLOCK_ADX (era 30) ELIMINAT. Motiv: analiza a 8 tranzactii
+# (29 nov - 3 dec) a aratat ca filtrul v29.8 nu s-a declansat practic niciodata.
+# ADX la intrare pe cele 8: 19.87 20.25 20.64 21.07 25.89 26.65 28.48 30.56 —
+# o SINGURA tranzactie peste pragul de 30, si aia a iesit pe castig. Toate cele
+# 5 pierderi au venit pe sub prag. Pragul fusese calibrat pe octombrie, unde
+# tranzactiile proaste aveau ADX 31-42; in decembrie piata are alta textura.
+# Concluzia: un prag numeric potrivit pe o luna de date e inutil luna urmatoare.
+# Acum regula e neconditionata — mean-reversion intra DOAR daca EMA50 urca,
+# indiferent de ADX. Nimic de reglat, deci nimic de supra-potrivit.
 EMA_PERIOD_TREND = 50
 EMA_PERIOD_MACRO = 30
 
@@ -1100,7 +1108,15 @@ def check_and_manage_futures_shorts(total_equity, btc_healthy):
                 continue
             if symbol in positions:
                 continue
-            if not btc_healthy and symbol != "BTCUSDT":
+            # v29.9: inainte era `if not btc_healthy and symbol != "BTCUSDT": continue`,
+            # adica shorturile pe ETH/SOL erau blocate exact cand BTC cadea sub EMA50 —
+            # fix momentul in care un short ar trebui sa lucreze. Filtrul fusese copiat
+            # din logica de long, unde are sens; pe short e pe dos.
+            # Inlocuit cu oglinda filtrului de long: nu deschidem short daca EMA50 a
+            # monedei URCA. Aceeasi functie, aceleasi date deja aduse, niciun prag nou.
+            ema_slope_s = calculate_ema_slope(closes, EMA_PERIOD_TREND, EMA_SLOPE_LOOKBACK)
+            if ema_slope_s is not None and ema_slope_s > EMA_SLOPE_MIN:
+                logger.info(f"⏸️ {symbol} SHORT: nu deschid — EMA50 urca ({ema_slope_s*100:+.2f}%)")
                 continue
 
             recent_low = min(lows[-(SHORT_BREAKOUT_LOOKBACK + 1):-1])
@@ -1193,14 +1209,17 @@ def run_bot():
     start_msg = (f"🤖 Bot v{__version__} (Spot Long + Futures Short) pornit! Mod: {mode}\n"
                  f"Balance start: {balance_display}\n"
                  f"💾 Date salvate în: {DATA_DIR}{' ✅ persistent' if DATA_DIR != '.' else ' ⚠️ EFEMER - se pierde la redeploy!'}\n"
-                 f"🔧 v29.8 NOU — FILTRU DE DIRECTIE (nu mai prinde cutitul care cade):\n"
-                 f"• Mean-reversion nu mai intra in trend puternic (ADX>{MEAN_REV_BLOCK_ADX}) decat daca\n"
-                 f"  EMA50 chiar URCA. Inainte codul SLABEA filtrul exact cand trendul era\n"
-                 f"  mai puternic — dar ADX masoara puterea, nu directia.\n"
-                 f"• Nou: panta EMA50 pe 1h ({EMA_SLOPE_LOOKBACK} lumanari in urma), nu doar pozitia pretului.\n"
+                 f"🔧 v29.9 NOU — pragul ADX scos, short deblocat:\n"
+                 f"• Mean-reversion intra acum DOAR daca EMA50 urca, indiferent de ADX.\n"
+                 f"  Pragul de 30 din v29.8 nu s-a declansat practic niciodata: din 8\n"
+                 f"  tranzactii (29 nov-3 dec) o singura una a fost peste el, iar toate\n"
+                 f"  cele 5 pierderi au venit pe sub, cu ADX intre 19.87 si 28.48.\n"
+                 f"• SHORT: scos filtrul care bloca ETH/SOL cand BTC era sub EMA50 —\n"
+                 f"  adica fix cand un short trebuia sa lucreze. Inlocuit cu oglinda\n"
+                 f"  filtrului de long: nu deschid short daca EMA50 a monedei urca.\n"
+                 f"🔧 v29.8 — FILTRU DE DIRECTIE (nu mai prinde cutitul care cade):\n"
+                 f"• Panta EMA50 ({EMA_SLOPE_LOOKBACK} lumanari in urma), nu doar pozitia pretului.\n"
                  f"• Mean-reversion cere pretul CHIAR peste EMA50 (toleranta 1.5% → 0%).\n"
-                 f"• Motiv: 15 oct-1 nov, mean-reversion in Regim=TREND a dat -$0.36 din -$0.63;\n"
-                 f"  doar cele cu ADX>30 au dat -$0.33 cu 6 stopuri din 9 tranzactii.\n"
                  f"🔧 v29.7 — FIX pe stopul protejat:\n"
                  f"• Plasa se armeaza acum la 100% din stop (nu 50%) si sta la 40% din stop,\n"
                  f"  minim +{PROTECTED_STOP_MIN_FLOOR*100:.1f}% brut. Inainte distanta prag→podea era 0.2×stop\n"
@@ -1329,19 +1348,14 @@ def run_bot():
                         regime_ok = (regime == "TREND") if REQUIRE_TREND_REGIME else True
                         size_multiplier = 1.0 if regime == "TREND" else RANGE_SIZE_MULTIPLIER
 
-                        # v29.8: INVERSAT. Codul vechi era:
-                        #     if regime == "TREND" and adx > 30:
-                        #         mean_rev_rsi_ok = rsi_15m < RSI_BUY_15M + 5 ...
-                        # adica atunci cand trendul era cel mai puternic, botul CUMPARA MAI USOR.
-                        # Dar ADX nu stie directia — o prabusire are ADX mare. Asa a cumparat
-                        # BTC la RSI 31 cu ADX 42.67, LINK la RSI 23.5 cu ADX 31, BGB la RSI 26
-                        # cu ADX 36 — toate stop-loss. Acum, in trend puternic, mean-reversion
-                        # intra DOAR daca EMA50 chiar urca (nu prindem cutitul care cade).
+                        # v29.9: conditia de directie e acum NECONDITIONATA.
+                        # v29.8 avea: if regime == "TREND" and adx > MEAN_REV_BLOCK_ADX,
+                        # iar pragul de 30 a lasat sa treaca toate cele 5 pierderi din
+                        # decembrie (ADX 19.87-28.48). Daca EMA50 nu urca, nu cumparam
+                        # dipul — oricat de linistit ar parea ADX-ul.
                         mean_rev_rsi_ok = rsi_15m < RSI_BUY_15M and RSI_MIN_1H < rsi_1h < RSI_MAX_1H
                         mean_rev_ema_ok = price > ema50_1h * MEAN_REV_EMA_TOLERANCE
-                        mean_rev_trend_ok = True
-                        if regime == "TREND" and adx and adx > MEAN_REV_BLOCK_ADX:
-                            mean_rev_trend_ok = ema_rising
+                        mean_rev_trend_ok = ema_rising
                         mean_rev_vwap_ok = price < vwap * 1.01 if vwap else True
                         mean_rev_ok = (mean_rev_rsi_ok and mean_rev_vwap_ok
                                        and mean_rev_ema_ok and mean_rev_trend_ok)
