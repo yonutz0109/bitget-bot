@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from logging.handlers import RotatingFileHandler
 
-__version__ = "30.0"
+__version__ = "30.1"
 
 # ---------------- CONFIG ----------------
 API_KEY = os.environ.get("BITGET_API_KEY", "")
@@ -399,21 +399,59 @@ class CircuitBreaker:
 
 circuit_breaker = CircuitBreaker(threshold=5, cooldown_seconds=60.0)
 
+TELEGRAM_MAX_CHARS = 4096   # limita impusa de API-ul Telegram pentru sendMessage
+TELEGRAM_CHUNK_CHARS = 3900 # marja de siguranta sub limita
+
+def _split_for_telegram(msg):
+    """v30.1: taie un mesaj lung in bucati sub limita Telegram.
+
+    Motiv: mesajul de pornire a tot crescut cu fiecare versiune si a ajuns la
+    4202 caractere. Telegram refuza orice peste 4096 cu 400 Bad Request, asa
+    ca anuntul v29.10 si cel v30.0 nu au ajuns niciodata — desi botul rula
+    corect. Inca un esec tacut, ca modulul de short.
+
+    Taie pe granite de linie cand poate, si taie brutal doar daca o singura
+    linie depaseste limita.
+    """
+    if len(msg) <= TELEGRAM_CHUNK_CHARS:
+        return [msg]
+    parts, current = [], ""
+    for line in msg.split("\n"):
+        while len(line) > TELEGRAM_CHUNK_CHARS:
+            if current:
+                parts.append(current); current = ""
+            parts.append(line[:TELEGRAM_CHUNK_CHARS])
+            line = line[TELEGRAM_CHUNK_CHARS:]
+        if len(current) + len(line) + 1 > TELEGRAM_CHUNK_CHARS:
+            parts.append(current); current = line
+        else:
+            current = line if not current else current + "\n" + line
+    if current:
+        parts.append(current)
+    return parts
+
+
 def send_telegram(msg):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID: return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    for attempt in range(1, 4):
-        try:
-            rate_limiter.acquire()
-            r = session.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg}, timeout=REQUEST_TIMEOUT)
-            if r.status_code == 200:
-                return
-            logger.error(f"Telegram HTTP {r.status_code} (incercarea {attempt}/3): {r.text[:200]}")
-        except Exception as e:
-            logger.error(f"Telegram error (incercarea {attempt}/3): {e}")
-        if attempt < 3:
-            time.sleep(2 * attempt)
-    logger.error(f"❌ Mesaj Telegram PIERDUT definitiv dupa 3 incercari: {msg[:100]}")
+    chunks = _split_for_telegram(msg)
+    if len(chunks) > 1:
+        logger.info(f"Mesaj Telegram de {len(msg)} caractere — il trimit in {len(chunks)} bucati.")
+    for idx, chunk in enumerate(chunks, 1):
+        text = chunk if len(chunks) == 1 else f"({idx}/{len(chunks)})\n{chunk}"
+        for attempt in range(1, 4):
+            try:
+                rate_limiter.acquire()
+                r = session.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=REQUEST_TIMEOUT)
+                if r.status_code == 200:
+                    break
+                logger.error(f"Telegram HTTP {r.status_code} (incercarea {attempt}/3): {r.text[:200]}")
+            except Exception as e:
+                logger.error(f"Telegram error (incercarea {attempt}/3): {e}")
+            if attempt < 3:
+                time.sleep(2 * attempt)
+        else:
+            logger.error(f"❌ Mesaj Telegram PIERDUT definitiv dupa 3 incercari: {text[:100]}")
 
 def format_block_stats():
     if not block_stats:
@@ -1373,46 +1411,16 @@ def run_bot():
                  f"• Peste toate: minimele reale Bitget depasesc bugetul de expunere la un\n"
                  f"  cont de marimea asta. Reparam si repornim cand creste contul.\n"
                  f"• Detaliile complete sunt in comentariul de deasupra FUTURES_ENABLED.\n"
-                 f"🔧 v29.9 — pragul ADX scos:\n"
-                 f"• Mean-reversion intra acum DOAR daca EMA50 urca, indiferent de ADX.\n"
-                 f"  Pragul de 30 din v29.8 nu s-a declansat practic niciodata: din 8\n"
-                 f"  tranzactii (29 nov-3 dec) o singura una a fost peste el, iar toate\n"
-                 f"  cele 5 pierderi au venit pe sub, cu ADX intre 19.87 si 28.48.\n"
-                 f"• SHORT: scos filtrul care bloca ETH/SOL cand BTC era sub EMA50 —\n"
-                 f"  adica fix cand un short trebuia sa lucreze. Inlocuit cu oglinda\n"
-                 f"  filtrului de long: nu deschid short daca EMA50 a monedei urca.\n"
-                 f"🔧 v29.8 — FILTRU DE DIRECTIE (nu mai prinde cutitul care cade):\n"
-                 f"• Panta EMA50 ({EMA_SLOPE_LOOKBACK} lumanari in urma), nu doar pozitia pretului.\n"
-                 f"• Mean-reversion cere pretul CHIAR peste EMA50 (toleranta 1.5% → 0%).\n"
-                 f"🔧 v29.7 — FIX pe stopul protejat:\n"
-                 f"• Plasa se armeaza acum la 100% din stop (nu 50%) si sta la 40% din stop,\n"
-                 f"  minim +{PROTECTED_STOP_MIN_FLOOR*100:.1f}% brut. Inainte distanta prag→podea era 0.2×stop\n"
-                 f"  (0.24% la un stop de 1.2%) = zgomot, si orice castig era taiat la +$0.01.\n"
-                 f"• Trepte noi: 1.0×stop→40%, 1.8×stop→100%, 2.6×stop→180%.\n"
-                 f"• Nicio iesire in afara stopului dur sub +0.4% net (era +0.2%).\n"
-                 f"🔧 v29.6:\n"
-                 f"• STOP-LOSS REAL la exchange: imediat dupa fiecare cumparare, botul plaseaza\n"
-                 f"  un ordin stop-loss direct pe Bitget. Se declanseaza AUTOMAT si INSTANT,\n"
-                 f"  chiar daca botul e oprit sau intarziat. Motiv: BGB a iesit la -2.5% desi\n"
-                 f"  stopul era 1.2% — pretul trecuse sub prag intre doua verificari.\n"
-                 f"• Ciclul de verificare redus 120s → {LOOP_INTERVAL}s, ca sa reactioneze mai rapid.\n"
-                 f"🔧 v29.5: Plase de siguranta PROPORTIONALE cu stop-loss-ul fiecarei tranzactii\n"
-                 f"   (50% din stop → protejeaza 30%; 100% din stop → protejeaza 60%).\n"
-                 f"   + fix resturi BTC/ETH (vinde balanta reala, nu doar cantitatea urmarita intern).\n"
-                 f"🔧 v29.4: Plase in trepte, trailing dinamic (ADX), re-intrare automata (long+short),\n"
-                 f"   Short-Continuation (oglinda short a Trend Continuation).\n"
-                 f"🔧 v29.3: Stop protejat de baza pornea la +0.5% (acum inlocuit de sistemul proportional).\n"
-                 f"🔧 v29.2: RSI_MOMENTUM_1H_MAX urcat 68→{RSI_MOMENTUM_1H_MAX} — momentum-ul nu mai e blocat de RSI 1h saturat pe rally-uri.\n"
-                 f"🔧 v29: Rate limiter, circuit breaker, health server (port {HEALTH_PORT}) pentru Northflank.\n"
-                 f"🔧 v29.1: Trend Continuation — doar BTC/ETH, cumpara pe mic pullback (0.3-2%)\n"
-                 f"   in trend puternic (ADX>{TREND_CONTINUATION_ADX_MIN}), fara banda RSI ingusta a momentum-ului.\n"
-                 f"🔧 v29: Futures short — {'ACTIV ' + str(FUTURES_LEVERAGE) + 'x Izolat pe ' + ', '.join(FUTURES_SYMBOLS) if FUTURES_ENABLED else 'OPRIT din v29.10'}.\n"
-                 f"   Long ramane pe Spot, Short pe Futures — fara conflict intre ele.\n"
-                 f"🔧 v27.1: trades.csv salveaza si RSI/ADX/volum de la INTRARE pentru backtesting.\n"
-                 f"🔧 v27: Alocare max/tranzactie {MAX_ALLOCATION_PER_TRADE*100:.0f}%, expunere totala max {MAX_TOTAL_EXPOSURE_PCT*100:.0f}%.\n"
-                 f"🔧 v26: Time exit la {MAX_HOLD_HOURS}h (7 zile).\n"
-                 f"🔧 v24: RSI formula Wilder, candele sortate cronologic, momentum cere candela verde.\n"
-                 f"🔧 v23: RSI>70 inchide pozitia DOAR daca e pe profit net (min +{RSI_SELL_MIN_NET_PROFIT*100:.1f}%).\n"
+                 f"🔧 Istoric pe scurt (detalii in comentariile din cod):\n"
+                 f"• v29.9: mean-reversion doar cand EMA50 urca, fara prag ADX.\n"
+                 f"• v29.8: filtru de directie — panta EMA50, nu doar pozitia pretului.\n"
+                 f"• v29.7: stop protejat reparat (se arma prea devreme si taia castigul).\n"
+                 f"• v29.6: stop-loss REAL la exchange + ciclu de {LOOP_INTERVAL}s.\n"
+                 f"• v29.5: plase proportionale cu stopul + fix resturi BTC/ETH.\n"
+                 f"• v29.4: trailing dinamic (ADX) + re-intrare automata.\n"
+                 f"• v29.1-29.3: Trend Continuation, praguri RSI momentum.\n"
+                 f"• v29: rate limiter, circuit breaker, health server (port {HEALTH_PORT}).\n"
+                 f"• Futures short: {'ACTIV' if FUTURES_ENABLED else 'OPRIT din v29.10'}.\n"
                  f"Comenzi: /pause /resume /status /stats /resetstats\n"
                  f"Risc 2% | Long max {MAX_CONCURRENT_POSITIONS}{' | Short max ' + str(MAX_FUTURES_POSITIONS) if FUTURES_ENABLED else ''}\n"
                  f"Monitorizez Spot: {', '.join(SYMBOLS)}")
