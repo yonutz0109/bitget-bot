@@ -20,7 +20,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from logging.handlers import RotatingFileHandler
 
-__version__ = "29.10"
+__version__ = "30.0"
 
 # ---------------- CONFIG ----------------
 API_KEY = os.environ.get("BITGET_API_KEY", "")
@@ -66,6 +66,45 @@ MOMENTUM_BREAKOUT_LOOKBACK = 10
 MOMENTUM_BREAKOUT_MARGIN = 0.001
 
 EMA_TOLERANCE = 0.985
+# ═══════════════════════════════════════════════════════════════
+# v30.0: COMUTATORUL MACRO
+# ═══════════════════════════════════════════════════════════════
+# Lipsea de la inceput si e motivul principal pentru care botul a pierdut
+# constant din octombrie incoace. Toate filtrele de pana acum se uitau la
+# ore sau zile (EMA50 pe 1h/4h); niciunul nu stia ca BTC a cazut de la
+# ~$83.000 la sub $60.000 si ETH de la ~$2.672 la ~$1.463. Botul cumpara
+# scaderi intr-o piata care scadea de cinci saptamani.
+#
+# Regula are DOUA parti, deliberat banale si NEREGLATE pe datele noastre:
+#
+#   1. STRUCTURA — media mobila de 200 de zile pe BTC. E cea mai folosita
+#      linie bull/bear din piata, exista de dinainte de botul asta si nu am
+#      ales-o eu potrivind-o pe istoricul nostru (exact ca sa nu repet
+#      greseala pragului ADX, calibrat pe o luna si inutil luna urmatoare).
+#
+#   2. ACUM — media pe 20 de zile si DIRECTIA ei fata de acum 5 zile.
+#      Asta e partea care raspunde la "cum merge piata in momentul asta".
+#      MA200 singura e lenta: ar fi reactionat la caderea din noiembrie cu
+#      vreo doua saptamani intarziere. MA20 reactioneaza in cateva zile.
+#
+# ATENTIE la o confuzie usoara: regula NU se uita la date vechi ca sa decida.
+# Se recalculeaza din pretul de ACUM, la fiecare ora. Cele 200 de zile sunt
+# doar fereastra peste care se face media — ca o temperatura medie, nu ca o
+# prognoza din trecut. Istoricul lung e util doar ca sa POT TESTA regula.
+#
+# Longurile noi sunt permise doar cand pretul e peste MA200 SI MA20 urca.
+# Pozitiile deja deschise sunt gestionate normal mai departe (stop, trailing,
+# plase) — comutatorul opreste doar intrarile, niciodata iesirile.
+MACRO_REGIME_ENABLED = True
+MACRO_REGIME_SYMBOL = "BTCUSDT"
+MACRO_REGIME_MA_DAYS = 200        # structura: bull sau bear
+MACRO_REGIME_FAST_MA_DAYS = 20    # acum: directia curenta
+MACRO_REGIME_FAST_SLOPE_DAYS = 5  # fata de acum cate zile masuram panta MA20
+MACRO_REGIME_RECHECK_SECONDS = 3600
+# Fara marja de bunavointa: o toleranta ca EMA_TOLERANCE=0.985 e exact ce a
+# facut filtrele vechi inutile intr-o coborare lenta, unde pretul sta lipit
+# pe sub linie si tot trece.
+MACRO_REGIME_TOLERANCE = 1.0
 # v29.8: filtre de DIRECTIE pentru mean-reversion. Analiza a 24 tranzactii
 # (15 oct - 1 nov) a aratat ca intrarile mean-reversion cu Regim=TREND au dat
 # net -$0.36 din -$0.63 total, iar cele cu ADX>30 singure -$0.33 cu 6 stopuri
@@ -430,9 +469,18 @@ def check_telegram_commands():
                 mode_txt = "⏸️ PAUZAT" if bot_paused else "▶️ ACTIV"
                 pos_txt = ", ".join(positions.keys()) if positions else "niciuna"
                 fut_txt = ", ".join(futures_positions.keys()) if futures_positions else "niciuna"
+                # v30.0: aratam si regimul macro — folosim valoarea din cache,
+                # nu fortam o cerere noua doar pentru /status
+                if not MACRO_REGIME_ENABLED:
+                    macro_txt = "comutator dezactivat"
+                elif macro_regime_bull is None:
+                    macro_txt = "inca nedeterminat"
+                else:
+                    macro_txt = f"{'🟢 BULL - long permis' if macro_regime_bull else '🔴 BEAR - long blocat'}\n{macro_regime_detail}"
                 send_telegram(f"{mode_txt}\nLong (Spot): {len(positions)}/{MAX_CONCURRENT_POSITIONS} ({pos_txt})\n"
-                              f"Short (Futures): {len(futures_positions)}/{MAX_FUTURES_POSITIONS} ({fut_txt})\n"
-                              f"PnL azi: {daily_realized_pnl:+.2f} USDT")
+                              + (f"Short (Futures): {len(futures_positions)}/{MAX_FUTURES_POSITIONS} ({fut_txt})\n" if FUTURES_ENABLED else "")
+                              + f"PnL azi: {daily_realized_pnl:+.2f} USDT\n"
+                              f"🌍 Regim macro: {macro_txt}")
             elif text in ("/stats", "/statistici"):
                 send_telegram(format_block_stats())
             elif text in ("/resetstats",):
@@ -504,6 +552,10 @@ block_stats_since = None
 _futures_leverage_set = set()
 reentry_armed = {}
 reentry_armed_short = {}
+# v30.0: starea regimului macro (comutatorul mare). None = inca nedeterminat.
+macro_regime_bull = None
+macro_regime_checked_at = 0.0
+macro_regime_detail = "nedeterminat"
 
 def update_heartbeat(status="ok", extra=None):
     try:
@@ -880,6 +932,67 @@ def compute_trade_size(usdt_balance, total_equity, stop_pct, price, size_multipl
     max_allowed = usdt_balance * MAX_ALLOCATION_PER_TRADE * 0.999
     return min(size_from_risk, max_allowed, usdt_balance)
 
+def get_macro_regime():
+    """v30.0: comutatorul mare. Returneaza (permis_long, detaliu_text).
+
+    Recalculat din pretul curent, cel mult o data pe ora (cache intre timp).
+
+    FAIL-VISIBLE, nu fail-silent: daca nu pot determina regimul, NU blochez
+    tacut — pastrez ultima valoare buna, iar daca n-am avut niciodata una,
+    las botul sa tranzactioneze si trag un semnal de alarma pe Telegram.
+    Lectia e de la modulul de short, care a stat mort trei luni fara ca
+    nimeni sa observe, pentru ca esecul lui era tacut.
+    """
+    global macro_regime_bull, macro_regime_checked_at, macro_regime_detail
+    if not MACRO_REGIME_ENABLED:
+        return True, "comutator dezactivat"
+    if macro_regime_bull is not None and (time.time() - macro_regime_checked_at) < MACRO_REGIME_RECHECK_SECONDS:
+        return macro_regime_bull, macro_regime_detail
+
+    needed = MACRO_REGIME_MA_DAYS + MACRO_REGIME_FAST_SLOPE_DAYS + 1
+    candles = get_candles(MACRO_REGIME_SYMBOL, "1day", needed + 20)
+    closes = get_closes(candles) if candles else []
+
+    if len(closes) < needed:
+        if macro_regime_bull is not None:
+            logger.warning(f"⚠️ Macro: doar {len(closes)}/{needed} lumanari zilnice — "
+                           f"pastrez ultima valoare ({macro_regime_detail})")
+            return macro_regime_bull, macro_regime_detail + " (date vechi)"
+        logger.error(f"❌ Macro: nu pot citi lumanarile zilnice ({len(closes)}/{needed}). "
+                     f"NU blochez — las botul sa mearga, dar anunt.")
+        send_telegram(f"⚠️ Comutatorul macro nu poate citi datele zilnice BTC "
+                      f"({len(closes)}/{needed} lumanari). Botul merge FARA filtrul macro "
+                      f"pana se rezolva — verifica logurile.")
+        return True, "INDISPONIBIL (fara filtru macro)"
+
+    price = closes[-1]
+    ma200 = sum(closes[-MACRO_REGIME_MA_DAYS:]) / MACRO_REGIME_MA_DAYS
+    ma20_now = sum(closes[-MACRO_REGIME_FAST_MA_DAYS:]) / MACRO_REGIME_FAST_MA_DAYS
+    past = closes[:-MACRO_REGIME_FAST_SLOPE_DAYS]
+    ma20_past = sum(past[-MACRO_REGIME_FAST_MA_DAYS:]) / MACRO_REGIME_FAST_MA_DAYS
+
+    above_ma200 = price > ma200 * MACRO_REGIME_TOLERANCE
+    ma20_rising = ma20_now > ma20_past
+    bull = above_ma200 and ma20_rising
+
+    slope_pct = (ma20_now - ma20_past) / ma20_past * 100 if ma20_past else 0.0
+    dist_pct = (price - ma200) / ma200 * 100 if ma200 else 0.0
+    detail = (f"BTC ${price:,.0f} | MA200 ${ma200:,.0f} ({dist_pct:+.1f}%) "
+              f"{'✅' if above_ma200 else '❌'} | MA20 {slope_pct:+.2f}%/5z "
+              f"{'↗' if ma20_rising else '↘'}")
+
+    previous = macro_regime_bull
+    macro_regime_bull, macro_regime_checked_at, macro_regime_detail = bull, time.time(), detail
+    if previous is not None and previous != bull:
+        msg = (f"{'🟢 REGIM BULL' if bull else '🔴 REGIM BEAR'} — "
+               f"{'botul poate deschide long-uri din nou' if bull else 'opresc long-urile noi'}\n{detail}")
+        logger.info(msg)
+        send_telegram(msg)
+    else:
+        logger.info(f"🌍 Macro: {'BULL' if bull else 'BEAR'} | {detail}")
+    return bull, detail
+
+
 def check_correlation_filter(symbol):
     if not positions: return True
     for existing_sym in positions:
@@ -1240,7 +1353,18 @@ def run_bot():
     start_msg = (f"🤖 Bot v{__version__} ({'Spot Long + Futures Short' if FUTURES_ENABLED else 'doar Spot Long'}) pornit! Mod: {mode}\n"
                  f"Balance start: {balance_display}\n"
                  f"💾 Date salvate în: {DATA_DIR}{' ✅ persistent' if DATA_DIR != '.' else ' ⚠️ EFEMER - se pierde la redeploy!'}\n"
-                 f"🔧 v29.10 NOU — SHORT OPRIT:\n"
+                 f"🔧 v30.0 NOU — COMUTATORUL MACRO:\n"
+                 f"• Botul nu mai deschide long-uri cand piata mare e in scadere.\n"
+                 f"  Doua conditii, amandoua pe BTC zilnic, recalculate la fiecare ora:\n"
+                 f"  (1) pretul peste media de {MACRO_REGIME_MA_DAYS} zile — structura bull;\n"
+                 f"  (2) media de {MACRO_REGIME_FAST_MA_DAYS} zile in CRESTERE fata de acum\n  {MACRO_REGIME_FAST_SLOPE_DAYS} zile — directia de acum.\n"
+                 f"• Pozitiile deja deschise nu sunt afectate: stop, trailing si plasele\n"
+                 f"  functioneaza normal. Comutatorul opreste doar INTRARILE.\n"
+                 f"• Primesti mesaj cand regimul se schimba, in ambele sensuri.\n"
+                 f"• Daca datele zilnice nu pot fi citite, botul NU se blocheaza tacut:\n"
+                 f"  merge fara filtru si te anunta. (Lectia modulului de short.)\n"
+                 f"• Vezi oricand starea cu /status.\n"
+                 f"🔧 v29.10 — SHORT OPRIT:\n"
                  f"• Modulul de futures short e dezactivat. A stat pornit din august si nu a\n"
                  f"  deschis niciodata o pozitie, nici in caderea BTC de la ~$83.000 la ~$60.000.\n"
                  f"• Trei defecte in lant, toate tacute: conditia principala se auto-anula\n"
@@ -1319,6 +1443,13 @@ def run_bot():
             btc_healthy, btc_reason = get_btc_health()
             if not btc_healthy:
                 logger.info(f"🚫 Filtru BTC activ: {btc_reason} — nu cumpar niciun altcoin in acest ciclu.")
+
+            # v30.0: comutatorul macro — se evalueaza o data pe ciclu, se aplica
+            # tuturor monedelor. Blocheaza DOAR intrarile; pozitiile deschise
+            # trec mai jos prin gestionarea normala (stop, trailing, plase).
+            macro_ok, macro_detail = get_macro_regime()
+            if not macro_ok:
+                logger.info(f"🔴 REGIM BEAR — nu deschid long-uri noi. {macro_detail}")
 
             fg_value, fg_label, fg_ok = get_fear_greed()
             if fg_value is not None:
@@ -1443,14 +1574,15 @@ def run_bot():
                         in_cooldown = in_cooldown and not reentry_ok
 
                         all_ok = (not bot_paused and not dd_blocked and btc_healthy and fg_ok and mkt_ok
-                                  and macro_uptrend and ema_ok and not in_cooldown and volume_ok
-                                  and spread_ok and corr_ok and regime_ok and entry_ok)
+                                  and macro_ok and macro_uptrend and ema_ok and not in_cooldown
+                                  and volume_ok and spread_ok and corr_ok and regime_ok and entry_ok)
 
                         if not all_ok:
                             blocked = []
                             if bot_paused: blocked.append("PAUZAT-manual")
                             if dd_blocked: blocked.append("daily-drawdown")
                             if not btc_healthy: blocked.append("BTC")
+                            if not macro_ok: blocked.append("REGIM-BEAR-macro")
                             if not fg_ok: blocked.append("FearGreed")
                             if not mkt_ok: blocked.append("piata-generala")
                             if not macro_uptrend: blocked.append("macro4h")
